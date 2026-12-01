@@ -4,6 +4,9 @@
 // Intended for testing corrections and submission flows in the test league.
 
 const { supabase } = require("../services/supabaseClient");
+const {
+  plenoMatchNumberForScoring,
+} = require("../services/quinipoloMatches");
 
 const GOAL_RANGES = ["-", "11/12", "+"];
 
@@ -108,14 +111,16 @@ const seedLeagueTestData = async (req, res) => {
       });
     }
 
-    // 5. Build random answers for each unseeded participant
+    // 5. Build random answers for each unseeded participant.
+    // Goal bands go on the Pleno (match 15 when the quinipolo has 15 matches).
+    const plenoMatchNumber = plenoMatchNumberForScoring(matches);
     const answerInserts = toSeed.map((uid) => {
       const answers = matches.map((match, index) => {
         const matchNumber = index + 1;
         const chosenWinner =
           Math.random() < 0.5 ? match.homeTeam : match.awayTeam;
 
-        if (matchNumber === 15) {
+        if (matchNumber === plenoMatchNumber) {
           return {
             matchNumber,
             chosenWinner,

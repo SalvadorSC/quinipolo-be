@@ -1,3 +1,5 @@
+// Inactive MongoDB rescore. Live scoring and edit recalculation go through
+// services/quinipoloMatches.js (processAndCorrectAnswers).
 /* const Leaderboard = require("../models/Leaderboard");
 const Quinipolo = require("../models/Quinipolo");
 const Answers = require("../models/Answers");
