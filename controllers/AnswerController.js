@@ -1,4 +1,10 @@
 const { supabase } = require("../services/supabaseClient");
+const {
+  cleanSubmittedAnswers,
+  matchCountForScoring,
+  plenoMatchNumberForScoring,
+  validateSubmittedAnswers,
+} = require("../services/quinipoloMatches");
 
 const submitQuinipoloAnswer = async (req, res) => {
   try {
@@ -20,10 +26,10 @@ const submitQuinipoloAnswer = async (req, res) => {
       return res.status(404).send("User not found");
     }
 
-    // Validate Quinipolo
+    // Validate Quinipolo and learn which match is the Pleno.
     const { data: quinipolo, error: quinipoloError } = await supabase
       .from("quinipolos")
-      .select("id")
+      .select("id, quinipolo")
       .eq("id", quinipoloId)
       .single();
 
@@ -43,43 +49,20 @@ const submitQuinipoloAnswer = async (req, res) => {
       return res.status(409).send("User has already answered this Quinipolo");
     }
 
-    // Clean and validate answers
-    const cleanAnswers = answers.map((answer) => {
-      // Remove the index suffix from chosenWinner (e.g., "Team Name__0" -> "Team Name")
-      const cleanChosenWinner = answer.chosenWinner.split("__")[0];
-
-      // Clean goals for match 15
-      let cleanGoalsHomeTeam = answer.goalsHomeTeam;
-      let cleanGoalsAwayTeam = answer.goalsAwayTeam;
-
-      if (answer.matchNumber === 15) {
-        cleanGoalsHomeTeam = answer.goalsHomeTeam
-          ? answer.goalsHomeTeam.split("__")[0]
-          : "";
-        cleanGoalsAwayTeam = answer.goalsAwayTeam
-          ? answer.goalsAwayTeam.split("__")[0]
-          : "";
-      }
-
-      return {
-        ...answer,
-        chosenWinner: cleanChosenWinner,
-        goalsHomeTeam: cleanGoalsHomeTeam,
-        goalsAwayTeam: cleanGoalsAwayTeam,
-      };
-    });
-
-    const isValidAnswer = (answer) => {
-      if (!answer.matchNumber || !answer.chosenWinner) {
-        return false;
-      }
-      return !(
-        answer.matchNumber === 15 &&
-        (!answer.goalsHomeTeam || !answer.goalsAwayTeam)
-      );
+    // Pleno goal bands are required on the Pleno match number (15 for a
+    // 15-match quinipolo, N for a shorter one). chosenWinner stays a team
+    // name or "empat".
+    const storedMatches = quinipolo.quinipolo;
+    const answerRules = {
+      matchCount: matchCountForScoring(storedMatches),
+      plenoMatchNumber: plenoMatchNumberForScoring(storedMatches),
     };
-
-    if (!Array.isArray(cleanAnswers) || !cleanAnswers.every(isValidAnswer)) {
+    const cleanAnswers = cleanSubmittedAnswers(
+      answers,
+      answerRules.plenoMatchNumber
+    );
+    const answerValidation = validateSubmittedAnswers(cleanAnswers, answerRules);
+    if (!answerValidation.ok) {
       return res.status(400).send("Invalid answers format");
     }
 

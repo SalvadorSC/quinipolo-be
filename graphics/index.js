@@ -2,7 +2,10 @@ const { supabase } = require("../services/supabaseClient");
 const { renderRanking } = require("./renderers/renderRanking");
 const { renderMatchResults } = require("./renderers/renderMatchResults");
 const { renderStatistics } = require("./renderers/renderStatistics");
-const { buildMatchResultsFromCorrectionSee } = require("./utils/matchResultsTransformer");
+const {
+  buildMatchResultsFromCorrectionSee,
+  imageHasMatches,
+} = require("./utils/matchResultsTransformer");
 const {
   resolveTeamLogoSource,
   findClosestMatchFromIndex,
@@ -50,17 +53,24 @@ async function generateGraphics(payload) {
 
   let logoAudit = null;
 
-  if (correctionSee && correctionSee.quinipolo?.length >= 15) {
+  if (
+    correctionSee &&
+    Array.isArray(correctionSee.quinipolo) &&
+    correctionSee.quinipolo.length > 0
+  ) {
     const { image1, image2 } = buildMatchResultsFromCorrectionSee(correctionSee, matchday);
+    const includeImage2 = imageHasMatches(image2);
     if (includeLogoAudit) {
       const allMatchesByLeague = [
         ...(image1.matchesByLeague || []),
-        ...(image2.matchesByLeague || []),
+        ...(includeImage2 ? image2.matchesByLeague || [] : []),
       ];
       logoAudit = await collectLogoAudit(allMatchesByLeague);
     }
     results.image1 = await renderMatchResults(image1);
-    results.image2 = await renderMatchResults(image2, { hideTitle: true });
+    if (includeImage2) {
+      results.image2 = await renderMatchResults(image2, { hideTitle: true });
+    }
   } else {
     if (hasExplicitImage1) {
       if (includeLogoAudit) logoAudit = await collectLogoAudit(payload.image1_lastResults?.matchesByLeague);

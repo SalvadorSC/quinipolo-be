@@ -1,6 +1,14 @@
+const {
+  plenoMatchNumberForScoring,
+} = require("../../services/quinipoloMatches");
+
 /**
  * Transforms correction-see (quinipolo + correct_answers) into matchesByLeague format.
- * Splits into two parts: first 7 matches (image1), remaining 8 (image2).
+ * Splits into two parts: first 7 matches (image1), then the rest (image2).
+ * A 15-match quinipolo is still 7 + 8. A shorter jornada leaves image2 empty
+ * when every match fits in the first image. The Pleno section keeps the
+ * "PLENO AL 15" label; that is the name of the bet, including when it is
+ * not match 15.
  */
 
 const LEAGUE_NAMES = {
@@ -16,9 +24,9 @@ const LEAGUE_NAMES = {
 const IMAGE1_MATCH_COUNT = 7;
 const IMAGE2_MATCH_COUNT = 8;
 
-function buildMatchFromItem(item, answer, matchNumber) {
+function buildMatchFromItem(item, answer, matchNumber, isPleno) {
   const cancelled = answer?.cancelled;
-  const isGame15 = item?.isGame15 || matchNumber === 15;
+  const isGame15 = isPleno;
   const hasExact =
     isGame15 &&
     answer?.goalsHomeTeamExact != null &&
@@ -108,18 +116,19 @@ function buildMatchResultsFromCorrectionSee(correctionSee, matchday = "J16") {
   const correctAnswers = correctionSee.correct_answers || [];
   const answerMap = new Map(correctAnswers.map((a) => [a.matchNumber, a]));
 
+  const plenoMatchNumber = plenoMatchNumberForScoring(quinipolo);
   const allMatches = quinipolo.map((item, i) => {
     const matchNumber = i + 1;
     const answer = answerMap.get(matchNumber);
-    const isGame15 = item?.isGame15 || matchNumber === 15;
-    const leagueId = isGame15 ? "PLENO_15" : item.leagueId;
-    const leagueName = isGame15
+    const isPleno = matchNumber === plenoMatchNumber;
+    const leagueId = isPleno ? "PLENO_15" : item.leagueId;
+    const leagueName = isPleno
       ? LEAGUE_NAMES.PLENO_15
       : LEAGUE_NAMES[item.leagueId] || item.leagueId;
-    const m = buildMatchFromItem(item, answer, matchNumber);
+    const m = buildMatchFromItem(item, answer, matchNumber, isPleno);
     m.leagueId = leagueId;
     m.leagueName = leagueName;
-    m.leagueSubLabel = isGame15 ? item.leagueId : null;
+    m.leagueSubLabel = isPleno ? item.leagueId : null;
     return m;
   });
 
@@ -137,7 +146,14 @@ function buildMatchResultsFromCorrectionSee(correctionSee, matchday = "J16") {
   };
 }
 
+function imageHasMatches(image) {
+  return (image?.matchesByLeague || []).some(
+    (group) => (group.matches || []).length > 0
+  );
+}
+
 module.exports = {
   buildMatchResultsFromCorrectionSee,
+  imageHasMatches,
   LEAGUE_NAMES,
 };

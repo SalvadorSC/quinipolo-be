@@ -41,7 +41,7 @@
  * @property {string} gameType - "waterpolo" | "football" | "basketball" | "handball" | "tennis"
  * @property {string} homeTeam - Home team name
  * @property {string} awayTeam - Away team name
- * @property {boolean} isGame15 - Whether this is the 15th game
+ * @property {boolean} isGame15 - Whether this match is the Pleno. At most one match is flagged; if none is, the last match is the Pleno.
  * @property {string} [date] - Match date (ISO date string)
  * @property {string} [leagueId] - League ID from scraper (optional)
  * @property {string} [leagueName] - League name from scraper (optional)
@@ -50,11 +50,11 @@
 /**
  * Correct answer structure
  * @typedef {Object} CorrectAnswer
- * @property {number} matchNumber - Match number (1-15)
- * @property {string} chosenWinner - "home" | "away" | "draw"
- * @property {string} goalsHomeTeam - Number of goals for home team
- * @property {string} goalsAwayTeam - Number of goals for away team
- * @property {boolean} isGame15 - Whether this is the 15th game
+ * @property {number} matchNumber - 1-based position in the quinipolo (1-N, N <= 15). The Pleno answer uses that position: 15 on a 15-match quinipolo, 6 on a 6-match quinipolo whose last match is the Pleno.
+ * @property {string} chosenWinner - Team name or "empat"
+ * @property {string} goalsHomeTeam - Pleno goal band ("-", "11/12", "+"). Other matches may carry a display score.
+ * @property {string} goalsAwayTeam - Pleno goal band for the away team
+ * @property {boolean} isGame15 - Whether this match is the Pleno
  */
 
 /**

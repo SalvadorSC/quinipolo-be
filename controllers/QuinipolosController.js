@@ -26,6 +26,14 @@ const {
 } = require("../services/leagueStatus");
 const { matchdayNumber } = require("../services/globalMatchday");
 const {
+  matchCountForScoring,
+  plenoMatchNumberForScoring,
+  scoreUserAnswers,
+  validateCorrectionAnswers,
+  validateQuinipoloMatches,
+  wasFullCorrectQuinipolo,
+} = require("../services/quinipoloMatches");
+const {
   LEGACY_GLOBAL_LEAGUE_2025_2026_ID,
 } = require("../config");
 
@@ -268,6 +276,11 @@ const createNewQuinipolo = async (req, res) => {
         return;
       }
 
+      const matchValidation = validateQuinipoloMatches(req.body.quinipolo);
+      if (!matchValidation.ok) {
+        return res.status(400).json({ error: matchValidation.error });
+      }
+
       const correctAnswers =
         req.body.correct_answers || req.body.correctAnswers || [];
 
@@ -350,6 +363,11 @@ const createQuinipoloForAllLeagues = async (req, res) => {
 
     if (!end_date) {
       return res.status(400).json({ error: "End date is required" });
+    }
+
+    const matchValidation = validateQuinipoloMatches(quinipolo);
+    if (!matchValidation.ok) {
+      return res.status(400).json({ error: matchValidation.error });
     }
 
     // Only active leagues. Finished seasons are excluded (HTTP 409 on the
@@ -480,6 +498,11 @@ const createQuinipoloForManagedLeagues = async (req, res) => {
 
     if (!end_date) {
       return res.status(400).json({ error: "End date is required" });
+    }
+
+    const matchValidation = validateQuinipoloMatches(quinipolo);
+    if (!matchValidation.ok) {
+      return res.status(400).json({ error: matchValidation.error });
     }
 
     // Only active managed leagues. Finished seasons cannot receive a new quinipolo.
@@ -991,7 +1014,7 @@ const processAndCorrectAnswers = async (
   // Get league ID and correction version
   const { data: quinipolo, error: quinipoloError } = await supabase
     .from("quinipolos")
-    .select("league_id, correction_count")
+    .select("league_id, correction_count, quinipolo")
     .eq("id", quinipoloId)
     .single();
 
@@ -1001,56 +1024,24 @@ const processAndCorrectAnswers = async (
 
   const leagueId = quinipolo.league_id;
   const newCorrectionVersion = (quinipolo.correction_count || 0) + 1;
+  const surveyMatches = quinipolo.quinipolo;
+  const matchCount = matchCountForScoring(surveyMatches);
+  const plenoMatchNumber = plenoMatchNumberForScoring(surveyMatches);
 
-  // Compute per-answer points and deltas
+  // Compute per-answer points and deltas. A perfect jornada is N correct
+  // results, including the Pleno winner and both goal bands.
   const perAnswer = answers.map((answer) => {
-    let points = 0;
-    let correct15thGame = false;
-    for (const userAnswer of answer.answers) {
-      const correct = correctedAnswers.find(
-        (c) => c.matchNumber === userAnswer.matchNumber,
-      );
-      if (!correct) continue;
-
-      // If match is cancelled, count it as correct for everyone
-      if (correct.cancelled === true) {
-        if (userAnswer.matchNumber === 15) {
-          // For game 15, also check if goals match (if user provided them)
-          // If cancelled, we count it as correct regardless
-          correct15thGame = true;
-          points += 1;
-        } else {
-          points += 1;
-        }
-        continue;
-      }
-
-      if (
-        userAnswer.chosenWinner === correct.chosenWinner &&
-        userAnswer.matchNumber !== 15
-      ) {
-        points += 1;
-      }
-      if (userAnswer.matchNumber === 15) {
-        const exact15th =
-          userAnswer.chosenWinner === correct.chosenWinner &&
-          userAnswer.goalsHomeTeam === correct.goalsHomeTeam &&
-          userAnswer.goalsAwayTeam === correct.goalsAwayTeam;
-        if (exact15th) {
-          correct15thGame = true;
-          points += 1;
-        }
-      }
-    }
-    const fullCorrectQuinipolo = points === 15 && correct15thGame;
+    const scored = scoreUserAnswers(answer.answers, correctedAnswers, {
+      matchCount,
+      plenoMatchNumber,
+    });
+    const { points, correct15thGame, fullCorrectQuinipolo } = scored;
     const pointsDifference = isEdit
       ? points - (answer.points_earned || 0)
       : points;
     const fullCorrectDelta = isEdit
       ? (fullCorrectQuinipolo ? 1 : 0) -
-        (answer.points_earned === 15 && (answer.correct15thGame || false)
-          ? 1
-          : 0)
+        (wasFullCorrectQuinipolo(answer, matchCount) ? 1 : 0)
       : fullCorrectQuinipolo
         ? 1
         : 0;
@@ -1233,6 +1224,14 @@ const correctQuinipolo = async (req, res) => {
       return res.status(404).json({ message: "Quinipolo not found" });
     }
 
+    const correctionCheck = validateCorrectionAnswers(
+      answers,
+      quinipolo.quinipolo
+    );
+    if (!correctionCheck.ok) {
+      return res.status(400).json({ message: correctionCheck.error });
+    }
+
     // Call a function to process and update answers
     console.log("Correcting Quinipolo", id);
     const results = await processAndCorrectAnswers(
@@ -1387,29 +1386,25 @@ const getUserPointsGained = async (quinipoloId, correctedAnswers) => {
     throw error;
   }
 
+  const { data: quinipoloRow, error: quinipoloRowError } = await supabase
+    .from("quinipolos")
+    .select("quinipolo")
+    .eq("id", quinipoloId)
+    .single();
+  if (quinipoloRowError) {
+    throw quinipoloRowError;
+  }
+  const matchCount = matchCountForScoring(quinipoloRow?.quinipolo);
+  const plenoMatchNumber = plenoMatchNumberForScoring(quinipoloRow?.quinipolo);
+
   let feedbackForModerator = [];
   for (let answer of answers) {
-    let points = 0;
-    let correct15thGame = false;
-
-    // Calculate points for each answer
-    answer.answers.forEach((userAnswer) => {
-      const correct = correctedAnswers.find(
-        (c) => c.matchNumber === userAnswer.matchNumber,
-      );
-      if (correct) {
-        if (userAnswer.chosenWinner === correct.chosenWinner) {
-          points += 1; // Basic point for correct winner
-        }
-
-        // Special handling for the 15th question
-        if (userAnswer.matchNumber === 15) {
-          correct15thGame =
-            userAnswer.goalsHomeTeam === correct.goalsHomeTeam &&
-            userAnswer.goalsAwayTeam === correct.goalsAwayTeam;
-        }
-      }
+    const scored = scoreUserAnswers(answer.answers, correctedAnswers, {
+      matchCount,
+      plenoMatchNumber,
     });
+    const points = scored.points;
+    const correct15thGame = scored.correct15thGame;
     // Get username from user_id
     const { data: userProfile } = await supabase
       .from("profiles")
@@ -1457,6 +1452,14 @@ const editQuinipoloCorrection = async (req, res) => {
 
     if (quinipoloError) {
       return res.status(404).json({ message: "Quinipolo not found" });
+    }
+
+    const correctionCheck = validateCorrectionAnswers(
+      answers,
+      quinipolo.quinipolo
+    );
+    if (!correctionCheck.ok) {
+      return res.status(400).json({ message: correctionCheck.error });
     }
 
     // Store correction history before making changes
