@@ -17,6 +17,9 @@ const {
   computeAnswerStatistics,
 } = require("../services/stats/computeAnswerStatistics");
 const {
+  getOrComputeAnswerStatistics,
+} = require("../services/stats/getOrComputeAnswerStatistics");
+const {
   notifyNewQuinipolo,
   notifyQuinolosCorrected,
 } = require("../services/NotificationService");
@@ -885,25 +888,13 @@ const getQuinipoloAnswersAndCorrections = async (req, res) => {
         .json({ message: "Error fetching answers", error: answersError });
     }
 
-    // Check if we need to compute statistics (lazy computation)
+    // Closed quinipolos cache statistics in answer_statistics.
     const deadlinePassed = new Date(quinipolo.end_date) < new Date();
-    const needsStatistics = deadlinePassed && !quinipolo.answer_statistics;
-
-    if (needsStatistics) {
+    if (deadlinePassed) {
       try {
-        const statistics = await computeAnswerStatistics(id);
-        if (statistics) {
-          // Store statistics in database
-          await supabase
-            .from("quinipolos")
-            .update({ answer_statistics: statistics })
-            .eq("id", id);
-
-          quinipolo.answer_statistics = statistics;
-        }
+        quinipolo.answer_statistics = await getOrComputeAnswerStatistics(id);
       } catch (error) {
-        console.warn("Failed to compute answer statistics:", error);
-        // Don't fail the request, just continue without statistics
+        console.error("Failed to load answer statistics:", error);
       }
     }
 
@@ -1654,25 +1645,13 @@ const getQuinipoloCorrectedById = async (req, res) => {
       return res.status(404).json({ message: "Quinipolo not found" });
     }
 
-    // Check if we need to compute statistics (lazy computation)
+    // Closed quinipolos cache statistics in answer_statistics.
     const deadlinePassed = new Date(quinipolo.end_date) < new Date();
-    const needsStatistics = deadlinePassed && !quinipolo.answer_statistics;
-
-    if (needsStatistics) {
+    if (deadlinePassed) {
       try {
-        const statistics = await computeAnswerStatistics(id);
-        if (statistics) {
-          // Store statistics in database
-          await supabase
-            .from("quinipolos")
-            .update({ answer_statistics: statistics })
-            .eq("id", id);
-
-          quinipolo.answer_statistics = statistics;
-        }
+        quinipolo.answer_statistics = await getOrComputeAnswerStatistics(id);
       } catch (error) {
-        console.warn("Failed to compute answer statistics:", error);
-        // Don't fail the request, just continue without statistics
+        console.error("Failed to load answer statistics:", error);
       }
     }
 
