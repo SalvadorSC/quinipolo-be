@@ -1,65 +1,129 @@
 // routes/auth.js
 const express = require("express");
-const { supabase } = require("../services/supabaseClient");
+const { rateLimit } = require("express-rate-limit");
+const { supabase, supabaseAuth } = require("../services/supabaseClient");
 const { validateUsername } = require("../utils/usernameValidation");
+const { authenticateToken, readBearerToken } = require("../middleware/auth");
+const { ageFromBirthday, isAtLeast18 } = require("../utils/age");
 const router = express.Router();
 
-// Google OAuth signup endpoint
-router.post("/google-signup", async (req, res) => {
+// Email confirmation means the browser often has no session yet. A matching
+// auth user created moments ago is enough; the body cannot name someone else.
+const SIGNUP_WINDOW_MS = 30 * 60 * 1000;
+
+const signupLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: Number(process.env.SIGNUP_RATE_LIMIT || 20),
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+});
+
+function rejection(status, error) {
+  return { status, body: { error, message: error } };
+}
+
+async function resolveEmailSignupUser(req) {
+  const token = readBearerToken(req);
+  if (token) {
+    const { data, error } = await supabaseAuth.auth.getUser(token);
+    if (error || !data?.user) return rejection(401, "Invalid session");
+    const user = data.user;
+    if (req.body?.userId && req.body.userId !== user.id) {
+      return rejection(400, "Could not verify the new account");
+    }
+    return { user };
+  }
+
+  const userId = req.body?.userId;
+  const email =
+    typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+  if (!userId || !email) {
+    return rejection(400, "User ID and email are required");
+  }
+
+  const { data, error } = await supabaseAuth.auth.admin.getUserById(userId);
+  const user = data?.user;
+  if (error || !user) return rejection(400, "Could not verify the new account");
+
+  const userEmail = String(user.email || "").trim().toLowerCase();
+  if (!userEmail || userEmail !== email) {
+    return rejection(400, "Email does not match the new account");
+  }
+
+  const createdAt = new Date(user.created_at).getTime();
+  const ageMs = Date.now() - createdAt;
+  if (!Number.isFinite(createdAt) || ageMs < -60 * 1000 || ageMs > SIGNUP_WINDOW_MS) {
+    return rejection(400, "Signup verification expired. Sign in and try again.");
+  }
+
+  return { user };
+}
+
+function emailsMatch(authUser, bodyEmail) {
+  if (typeof bodyEmail !== "string" || bodyEmail.trim() === "") return true;
+  return (
+    bodyEmail.trim().toLowerCase() ===
+    String(authUser.email || "").trim().toLowerCase()
+  );
+}
+
+async function insertProfile({ user, username, fullName, birthday }) {
+  const age = ageFromBirthday(birthday);
+  if (age === null) {
+    return rejection(400, "A valid birthday is required");
+  }
+  if (age < 18) {
+    return rejection(400, "You must be 18 or older to sign up");
+  }
+
+  const { error: profileError } = await supabase.from("profiles").insert({
+    id: user.id,
+    role: "user",
+    username,
+    email: user.email,
+    full_name: fullName,
+    birthday,
+    is_user_over_18: isAtLeast18(birthday),
+  });
+
+  if (profileError) {
+    console.error("Error creating profile:", profileError.code || "unknown");
+    if (profileError.code === "23505") {
+      return rejection(400, "A user with this email already exists");
+    }
+    return rejection(500, "Could not create profile");
+  }
+
+  return { profileCreated: true };
+}
+
+// Google sign-in already has a session, so the token is the identity.
+router.post("/google-signup", signupLimiter, authenticateToken, async (req, res) => {
   try {
-    const { userId, email, fullName, username, birthday, isUserOver18 } =
-      req.body;
+    const user = req.user;
+    const { fullName, username, birthday } = req.body || {};
 
-    console.log("Google signup request received:", {
-      userId,
-      email,
-      fullName,
-      username,
-    });
-
-    if (!userId || !email) {
+    if (!user.email) {
+      return res.status(400).json({ error: "Email is required", message: "Email is required" });
+    }
+    if (!emailsMatch(user, req.body?.email)) {
       return res.status(400).json({
-        error: "User ID and email are required for Google signup",
+        error: "Email does not match the signed-in account",
+        message: "Email does not match the signed-in account",
       });
     }
 
-    // Validate age if birthday is provided
-    if (birthday) {
-      const birthDate = new Date(birthday);
-      const today = new Date();
-      let age = today.getFullYear() - birthDate.getFullYear();
-      const monthDiff = today.getMonth() - birthDate.getMonth();
-      if (
-        monthDiff < 0 ||
-        (monthDiff === 0 && today.getDate() < birthDate.getDate())
-      ) {
-        age--;
-      }
-
-      if (age < 18) {
-        return res
-          .status(400)
-          .json({ error: "You must be 18 or older to sign up" });
-      }
-    }
-
-    // Validate username if provided
     if (username) {
       const validation = await validateUsername(username);
       if (!validation.isValid) {
-        return res.status(400).json({
-          error: validation.error,
-        });
+        return res.status(400).json({ error: validation.error, message: validation.error });
       }
     }
 
-    // Generate a username from email if not provided
     let finalUsername = username;
     if (!finalUsername) {
-      const emailPrefix = email.split("@")[0];
+      const emailPrefix = String(user.email).split("@")[0];
       finalUsername = emailPrefix;
-
-      // Check if username exists and add a number if needed
       let counter = 1;
       let testUsername = finalUsername;
       while (true) {
@@ -67,187 +131,123 @@ router.post("/google-signup", async (req, res) => {
           .from("profiles")
           .select("username")
           .eq("username", testUsername)
-          .single();
+          .maybeSingle();
 
         if (!existingUser) {
           finalUsername = testUsername;
           break;
         }
-        testUsername = `${finalUsername}${counter}`;
+        testUsername = `${emailPrefix}${counter}`;
         counter++;
+        if (counter > 50) {
+          return res.status(500).json({ error: "Could not choose a username" });
+        }
       }
     }
 
-    // Check if profile already exists
     const { data: existingProfile, error: profileCheckError } = await supabase
       .from("profiles")
-      .select("*")
-      .eq("id", userId)
-      .single();
+      .select("id, username, role")
+      .eq("id", user.id)
+      .maybeSingle();
+
+    if (profileCheckError) {
+      console.error("Profile check failed");
+      return res.status(500).json({ error: "Could not verify profile" });
+    }
 
     if (existingProfile) {
-      console.log("Profile already exists for Google user:", userId);
       return res.status(200).json({
         message: "User profile already exists",
         username: existingProfile.username,
       });
     }
 
-    // Create profile for Google user
-    console.log("Creating profile for Google user:", userId);
-    const { error: profileError } = await supabase.from("profiles").insert({
-      id: userId,
-      role: "user",
+    const created = await insertProfile({
+      user,
       username: finalUsername,
-      email: email,
-      full_name: fullName || email.split("@")[0],
-      birthday: birthday,
-      is_user_over_18: isUserOver18 || true, // Use provided value or default to true
+      fullName: fullName || String(user.email).split("@")[0],
+      birthday,
     });
-
-    if (profileError) {
-      console.error("Error creating Google user profile:", profileError);
-      if (profileError.code === "23505") {
-        return res.status(400).json({
-          error: "A user with this email already exists",
-        });
-      }
-      return res.status(500).json({ error: profileError.message });
+    if (created.status) {
+      return res.status(created.status).json(created.body);
     }
 
-    // Add to global league
-    const {
-      joinLeagueByIdSupabase,
-    } = require("../controllers/LeaguesController");
-    await joinLeagueByIdSupabase("global", userId, finalUsername);
+    const { joinLeagueByIdSupabase } = require("../controllers/LeaguesController");
+    await joinLeagueByIdSupabase("global", user.id, finalUsername);
 
-    res.status(201).json({
+    return res.status(201).json({
       message: "Google user profile created successfully",
       username: finalUsername,
     });
   } catch (error) {
-    console.error("Error creating Google user:", error);
-    res.status(500).send("Internal Server Error");
+    console.error("Error creating Google user");
+    return res.status(500).json({ error: "Internal Server Error" });
   }
 });
 
-// Signup endpoint
-router.post("/signup", async (req, res) => {
+// Signup endpoint. Works without a browser session when email confirmation is on.
+router.post("/signup", signupLimiter, async (req, res) => {
   try {
-    const { email, username, fullName, leagues, birthday, isUserOver18 } =
-      req.body;
+    const { username, fullName, leagues, birthday } = req.body || {};
 
-    console.log("Signup request received:", {
-      email,
-      username,
-      fullName,
-      userId: req.body.userId,
-      bodyKeys: Object.keys(req.body),
-    });
-
-    // Validate username - it's required
     if (!username || username.trim().length === 0) {
       return res.status(400).json({
         error: "Username is required and cannot be empty",
+        message: "Username is required and cannot be empty",
       });
     }
 
     const validation = await validateUsername(username);
     if (!validation.isValid) {
+      return res.status(400).json({ error: validation.error, message: validation.error });
+    }
+
+    const resolved = await resolveEmailSignupUser(req);
+    if (resolved.status) return res.status(resolved.status).json(resolved.body);
+    const user = resolved.user;
+    if (!emailsMatch(user, req.body?.email)) {
       return res.status(400).json({
-        error: validation.error,
+        error: "Email does not match the new account",
+        message: "Email does not match the new account",
       });
     }
 
-    // Get user ID from request body (provided by frontend after Supabase auth)
-    const userId = req.body.userId;
-    if (!userId) {
-      return res.status(400).json({
-        error:
-          "User ID is required. Please complete Supabase authentication first.",
-      });
-    }
-
-    // Create profile for the user (user already created in Supabase auth)
-    const {
-      joinLeagueByIdSupabase,
-    } = require("../controllers/LeaguesController");
-
-    // Create profile if it doesn't exist
     const { data: existingProfile, error: profileCheckError } = await supabase
       .from("profiles")
-      .select("*")
-      .eq("id", userId)
-      .single();
+      .select("id, username")
+      .eq("id", user.id)
+      .maybeSingle();
 
-    if (profileCheckError && profileCheckError.code === "PGRST116") {
-      console.log("Creating profile for user:", userId);
-      // Validate birthday and calculate age
-      const birthDate = new Date(birthday);
-      const today = new Date();
-      let age = today.getFullYear() - birthDate.getFullYear();
-      const monthDiff = today.getMonth() - birthDate.getMonth();
-      if (
-        monthDiff < 0 ||
-        (monthDiff === 0 && today.getDate() < birthDate.getDate())
-      ) {
-        age--;
-      }
+    if (profileCheckError) {
+      console.error("Profile check failed");
+      return res.status(500).json({ error: "Could not verify profile" });
+    }
 
-      if (age < 18) {
-        return res
-          .status(400)
-          .json({ error: "You must be 18 or older to sign up" });
-      }
+    const { joinLeagueByIdSupabase } = require("../controllers/LeaguesController");
 
-      const { error: profileError } = await supabase.from("profiles").insert({
-        id: userId,
-        role: "user",
-        username: username,
-        email: email,
-        full_name: fullName,
-        birthday: birthday,
-        is_user_over_18: !!isUserOver18,
+    if (!existingProfile) {
+      const created = await insertProfile({
+        user,
+        username: username.trim(),
+        fullName,
+        birthday,
       });
-
-      if (profileError) {
-        console.error("Error creating profile:", profileError);
-        // If it's a duplicate key error, the profile already exists, which is fine
-        if (profileError.code !== "23505") {
-          return res.status(500).json({ error: profileError.message });
-        }
-      }
-    } else {
-      console.log("Profile already exists for user:", userId);
+      if (created.status) return res.status(created.status).json(created.body);
     }
 
-    // Add to global league if specified
     if (leagues && leagues.includes("global")) {
-      await joinLeagueByIdSupabase("global", userId, username);
+      await joinLeagueByIdSupabase("global", user.id, username.trim());
     }
 
-    res.status(201).json({ message: "User profile created successfully" });
-  } catch (error) {
-    console.error("Error creating user:", error);
-    res.status(500).send("Internal Server Error");
-  }
-});
-
-// Login endpoint
-router.post("/login", async (req, res) => {
-  try {
-    const { email, password } = req.body;
-    const { data, error } = await supabase.auth.signInWithPassword({
-      email,
-      password,
+    return res.status(existingProfile ? 200 : 201).json({
+      message: existingProfile
+        ? "User profile already exists"
+        : "User profile created successfully",
     });
-    if (error) {
-      return res.status(400).json({ error: error.message });
-    }
-    res.status(200).json({ message: "Login successful", data });
   } catch (error) {
-    console.error("Login error:", error);
-    res.status(500).send("Internal Server Error");
+    console.error("Error creating user");
+    return res.status(500).json({ error: "Internal Server Error" });
   }
 });
 

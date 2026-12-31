@@ -88,6 +88,19 @@ A league with `status = "finished"` stays readable (league detail, quinipolos, l
 
 Re-running the cutover is safe: the season label is not appended twice, the new Global is not duplicated, memberships are skipped when they already exist, and CNBeras is never set to `finished`. If a previous run closed CNBeras, the script sets it back to `active`.
 
+## Security migration (draft, not applied)
+
+`migrations/DRAFT_NOT_APPLIED_20261230_security_hardening.sql` is a review copy. Nothing in this service reads or runs the `migrations/` folder on startup or deploy. Apply it by hand in the Supabase SQL editor only after this backend release is deployed and you have read the file.
+
+Order:
+
+1. Deploy this backend. It uses the service role, so it keeps serving the web, mobile, and Capacitor apps, the signed Stripe webhook, and the scraper after the database change.
+2. Review the draft in a transaction. The file begins with `BEGIN` and ends with `COMMIT`.
+3. Run the checks commented at the bottom of the file, then commit.
+4. If something is wrong before commit, `ROLLBACK`. After commit, use the rollback notes at the bottom of the same file. Backup copies of the previous policies and grants are stored in the `private` schema by the migration.
+
+The API process must not be pointed at this file. Do not add it to a deploy command.
+
 ## Project Structure
 
 - `app.js` - Main application entry point
