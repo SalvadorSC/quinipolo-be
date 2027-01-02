@@ -8,34 +8,56 @@ const {
 
 const submitQuinipoloAnswer = async (req, res) => {
   try {
-    const { quinipoloId, answers, username } = req.body;
-    console.log("Received answer submission:", {
-      quinipoloId,
-      username,
-      answersCount: answers?.length,
-    });
+    const userId = req.user?.id;
+    if (!userId) return res.sendStatus(401);
+    const { quinipoloId, answers } = req.body;
 
-    // Validate User by username and get user_id
     const { data: user, error: userError } = await supabase
       .from("profiles")
-      .select("id")
-      .eq("username", username)
+      .select("id, username")
+      .eq("id", userId)
       .single();
 
-    if (userError) {
+    if (userError || !user) {
       return res.status(404).send("User not found");
     }
 
-    // Validate Quinipolo and learn which match is the Pleno.
     const { data: quinipolo, error: quinipoloError } = await supabase
       .from("quinipolos")
-      .select("id, quinipolo")
+      .select("id, quinipolo, end_date, is_deleted, league_id")
       .eq("id", quinipoloId)
       .single();
 
-    if (quinipoloError) {
+    if (quinipoloError || !quinipolo || quinipolo.is_deleted) {
       return res.status(404).send("Quinipolo survey not found");
     }
+
+    if (quinipolo.end_date && new Date() > new Date(quinipolo.end_date)) {
+      return res.status(400).json({
+        error: "Deadline passed",
+        message: "Deadline passed",
+      });
+    }
+
+    const { data: membership, error: membershipError } = await supabase
+      .from("user_leagues")
+      .select("user_id")
+      .eq("user_id", user.id)
+      .eq("league_id", quinipolo.league_id)
+      .maybeSingle();
+
+    if (membershipError) {
+      console.error("Error checking league membership");
+      return res.status(500).send("Internal Server Error");
+    }
+    if (!membership) {
+      return res.status(400).json({
+        error: "You are not a member of this league",
+        message: "You are not a member of this league",
+      });
+    }
+
+    const username = user.username;
 
     // Check if the user has already answered this Quinipolo
     const { data: existingAnswer } = await supabase

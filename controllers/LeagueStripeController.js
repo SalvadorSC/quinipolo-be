@@ -3,6 +3,7 @@ const Stripe = require("stripe");
 const { STRIPE_KEY, STRIPE_PRICE_IDS } = require("../config");
 const stripe = Stripe(STRIPE_KEY);
 const { supabase } = require("../services/supabaseClient");
+const { isGlobalAdmin } = require("../middleware/roles");
 
 // Ensure the creator has a moderator membership in user_leagues
 const ensureUserLeagueModerator = async (userId, leagueId) => {
@@ -69,17 +70,17 @@ const LEAGUE_TIERS = {
 // Create a Stripe checkout session for league creation
 const createLeagueCheckoutSession = async (req, res) => {
   try {
-    const { tier, leagueName, leagueDescription, isPrivate, userId } = req.body;
+    const userId = req.user?.id;
+    if (!userId) return res.sendStatus(401);
+    const { tier, leagueName, leagueDescription, isPrivate } = req.body;
     const iconStyleFromBody = req.body.iconStyle || req.body.icon_style || null;
 
     if (!tier || !LEAGUE_TIERS[tier]) {
       return res.status(400).json({ error: "Invalid tier specified" });
     }
 
-    if (!leagueName || !userId) {
-      return res
-        .status(400)
-        .json({ error: "League name and user ID are required" });
+    if (!leagueName) {
+      return res.status(400).json({ error: "League name is required" });
     }
 
     // Get user profile from Supabase
@@ -171,7 +172,6 @@ const createLeagueCheckoutSession = async (req, res) => {
 // Handle Stripe webhook events for league payments
 const handleLeaguePaymentWebhook = async (req, res) => {
   console.log("Webhook received:", req.method, req.url);
-  console.log("Webhook headers:", req.headers);
   console.log("Webhook body length:", req.body?.length);
 
   const sig = req.headers["stripe-signature"];
@@ -340,7 +340,15 @@ const getLeagueTiers = async (req, res) => {
 // Verify league subscription status
 const verifyLeagueSubscription = async (req, res) => {
   try {
-    const { leagueId, userId } = req.params;
+    if (!req.user?.id) return res.sendStatus(401);
+    const { leagueId, userId: requestedUserId } = req.params;
+    let userId = req.user.id;
+    if (requestedUserId && requestedUserId !== req.user.id) {
+      if (!(await isGlobalAdmin(req.user.id))) {
+        return res.status(403).json({ error: "Forbidden" });
+      }
+      userId = requestedUserId;
+    }
 
     const { data: subscription, error } = await supabase
       .from("league_subscriptions")
@@ -370,12 +378,19 @@ const verifyLeagueSubscription = async (req, res) => {
 // Get checkout session details and resolve created league if any
 const getCheckoutSessionStatus = async (req, res) => {
   try {
+    if (!req.user?.id) return res.sendStatus(401);
     const { sessionId } = req.params;
     if (!sessionId) {
       return res.status(400).json({ error: "Missing sessionId" });
     }
 
     const session = await stripe.checkout.sessions.retrieve(sessionId);
+    const sessionUserId = session?.metadata?.user_id || null;
+    if (sessionUserId && sessionUserId !== req.user.id) {
+      if (!(await isGlobalAdmin(req.user.id))) {
+        return res.status(403).json({ error: "Forbidden" });
+      }
+    }
 
     // Attempt to locate the league created by the webhook
     const tier = session?.metadata?.tier || null;

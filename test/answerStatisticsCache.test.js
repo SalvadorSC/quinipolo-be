@@ -122,6 +122,18 @@ function respond(call) {
     return { data: [{ id: QUINIPOLO_ID }], error: null };
   }
 
+  if (call.table === "leagues") {
+    return {
+      data: {
+        id: LEAGUE_ID,
+        is_private: false,
+        created_by: USER_ID,
+        status: "active",
+      },
+      error: null,
+    };
+  }
+
   if (call.table === "answers") {
     if (scenario.answersMissing) {
       return {

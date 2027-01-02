@@ -2,22 +2,44 @@
 const express = require("express");
 const router = express.Router();
 const TeamsController = require("../controllers/TeamsController");
+const { authenticateToken } = require("../middleware/auth");
+const { requireGlobalAdmin } = require("../middleware/roles");
 
-// Define a route for fetching all teams grouped by sport
+// Public team catalogs used by the quinipolo form and the offline team map.
 router.get("/all", TeamsController.getAllTeams);
-
-// Fetch every waterpolo team with full record data
 router.get("/waterpolo", TeamsController.getWaterpoloTeams);
 
-// Fetch waterpolo teams with logo audit (resolved/missing/closestMatch)
-router.get("/waterpolo/full", TeamsController.getWaterpoloTeamsFull);
+router.get(
+  "/waterpolo/full",
+  authenticateToken,
+  requireGlobalAdmin,
+  TeamsController.getWaterpoloTeamsFull
+);
 
-// Duplicate detection and merge (for curator) - must be before /:id
-router.get("/waterpolo/duplicates", TeamsController.getDuplicateGroups);
-router.post("/merge", TeamsController.mergeTeams);
-router.get("/quinipolo-count", TeamsController.getQuinipoloCountForTeam);
+router.get(
+  "/waterpolo/duplicates",
+  authenticateToken,
+  requireGlobalAdmin,
+  TeamsController.getDuplicateGroups
+);
+router.post(
+  "/merge",
+  authenticateToken,
+  requireGlobalAdmin,
+  TeamsController.mergeTeams
+);
+router.get(
+  "/quinipolo-count",
+  authenticateToken,
+  requireGlobalAdmin,
+  TeamsController.getQuinipoloCountForTeam
+);
 
-// Update team (gender, alias, team_type)
-router.patch("/:id", TeamsController.updateTeam);
+router.patch(
+  "/:id",
+  authenticateToken,
+  requireGlobalAdmin,
+  TeamsController.updateTeam
+);
 
 module.exports = router;

@@ -19,33 +19,50 @@ const getAllUsers = async (req, res) => {
   }
 };
 
-const getUserRole = async (req, res) => {
-  try {
-    console.log("Fetching user's role", req.params.email);
-    const user = await User.getUserByEmail(req.params.email);
-    res.status(200).json(user.role);
-  } catch (error) {
-    console.error("Error fetching users:", error);
-    res.status(500).send("Internal Server Error");
-  }
-};
+const PRIVILEGED_PROFILE_FIELDS = [
+  "role",
+  "has_scraper_access",
+  "is_user_over_18",
+  "id",
+  "points",
+  "stripe_customer_id",
+];
 
 // Removed legacy getUserBasicData endpoint (used username, deprecated)
 
 const createUser = async (req, res) => {
   try {
-    const newUser = await User.createUser(req.body);
+    const userId = req.user?.id;
+    if (!userId) return res.sendStatus(401);
 
-    // Add user to global league if specified in request
-    if (req.body.leagues && req.body.leagues.includes("global")) {
-      const { joinLeagueByIdSupabase } = require("./LeaguesController");
-      await joinLeagueByIdSupabase("global", newUser.id, newUser.username);
+    const forbidden = PRIVILEGED_PROFILE_FIELDS.find((field) =>
+      Object.prototype.hasOwnProperty.call(req.body || {}, field)
+    );
+    if (forbidden) {
+      return res.status(400).json({ error: "That field cannot be set here" });
     }
 
-    console.log("User created successfully:", newUser);
-    res.status(201).json(newUser);
+    const { data: existing, error: existingError } = await supabase
+      .from("profiles")
+      .select("id, username, role")
+      .eq("id", userId)
+      .maybeSingle();
+    if (existingError) {
+      return res.status(500).json({ error: "Could not verify profile" });
+    }
+    if (existing) {
+      return res.status(200).json({
+        id: existing.id,
+        username: existing.username,
+        role: existing.role,
+      });
+    }
+
+    return res.status(400).json({
+      error: "Complete signup before creating a profile",
+    });
   } catch (error) {
-    console.error("Error creating user:", error);
+    console.error("Error creating user");
     res.status(500).send("Internal Server Error");
   }
 };
@@ -168,7 +185,14 @@ const getAllUserInformation = async (req, res) => {
 const updateMyProfile = async (req, res) => {
   try {
     const userId = req.user.id;
-    const { username, email } = req.body || {};
+    const body = req.body || {};
+    const forbidden = PRIVILEGED_PROFILE_FIELDS.find((field) =>
+      Object.prototype.hasOwnProperty.call(body, field)
+    );
+    if (forbidden) {
+      return res.status(400).json({ error: "That field cannot be changed here" });
+    }
+    const { username, email } = body;
 
     const updates = {};
     if (typeof username === "string" && username.trim().length > 0) {
@@ -214,7 +238,6 @@ const updateMyProfile = async (req, res) => {
 module.exports = {
   getAllUsers,
   createUser,
-  getUserRole,
   getUserName,
   updateUserSubscription,
   checkLeaguesAndUpdateUser,

@@ -1,4 +1,5 @@
 const { supabase } = require("../services/supabaseClient");
+const { canReadLeague, loadLeague } = require("../middleware/roles");
 const {
   computeAnswerStatistics,
 } = require("../services/stats/computeAnswerStatistics");
@@ -14,11 +15,16 @@ const getAnswerStatistics = async (req, res) => {
     // First, get the quinipolo to check deadline
     const { data: quinipolo, error: quinipoloError } = await supabase
       .from("quinipolos")
-      .select("id, end_date")
+      .select("id, end_date, league_id")
       .eq("id", quinipoloId)
       .single();
 
     if (quinipoloError) {
+      return res.status(404).json({ message: "Quinipolo not found" });
+    }
+
+    const league = await loadLeague(quinipolo.league_id);
+    if (!league || !(await canReadLeague(req.user?.id, league))) {
       return res.status(404).json({ message: "Quinipolo not found" });
     }
 

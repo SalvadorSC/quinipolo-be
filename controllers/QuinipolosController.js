@@ -39,6 +39,37 @@ const {
 const {
   LEGACY_GLOBAL_LEAGUE_2025_2026_ID,
 } = require("../config");
+const {
+  canReadLeague,
+  isLeagueModerator,
+  loadLeague,
+  loadViewer,
+  viewerCanRead,
+  viewerModerates,
+} = require("../middleware/roles");
+
+function redactUnreleasedAnswers(quinipolo, reveal) {
+  if (!quinipolo || reveal || quinipolo.has_been_corrected) return quinipolo;
+  if (quinipolo.end_date && new Date(quinipolo.end_date) < new Date()) {
+    return quinipolo;
+  }
+  if (!Object.prototype.hasOwnProperty.call(quinipolo, "correct_answers")) {
+    return quinipolo;
+  }
+  return { ...quinipolo, correct_answers: [] };
+}
+
+async function readAccess(req, leagueId) {
+  const league = await loadLeague(leagueId);
+  if (!league || !(await canReadLeague(req.user?.id, league))) {
+    return { ok: false, reveal: false };
+  }
+  if (!req.user?.id) return { ok: true, reveal: false };
+  return {
+    ok: true,
+    reveal: await isLeagueModerator(req.user.id, leagueId),
+  };
+}
 
 /** Dev-only: fake quinipolo for testing correction flow. ID: mock-correction */
 const MOCK_CORRECTION_QUINIPOLO_ID = "mock-correction";
@@ -212,11 +243,13 @@ const addNewTeams = async (teamsObj) => {
 
 const getAllQuinipolo = async (req, res) => {
   try {
+    if (!req.user?.id) return res.sendStatus(401);
+    const viewer = await loadViewer(req.user.id);
     console.log("Fetching all quinipolos");
     const { data: quinipolos, error } = await supabase.from("quinipolos")
       .select(`
         *,
-        leagues!inner(league_name)
+        leagues!inner(league_name, is_private, created_by)
       `);
 
     if (error) {
@@ -225,25 +258,37 @@ const getAllQuinipolo = async (req, res) => {
     }
 
     // Transform to match expected format
-    const transformedQuinipolos = quinipolos.map((quinipolo) => ({
-      id: quinipolo.id,
-      league_id: quinipolo.league_id,
-      league_name: quinipolo.leagues.league_name,
-      quinipolo: quinipolo.quinipolo,
-      end_date: quinipolo.end_date,
-      has_been_corrected: quinipolo.has_been_corrected,
-      creation_date: quinipolo.creation_date,
-      is_deleted: quinipolo.is_deleted,
-      participants_who_answered: quinipolo.participants_who_answered || [],
-      correct_answers: quinipolo.correct_answers || [],
-      // Legacy fields for backward compatibility
-      leagueName: quinipolo.leagues.league_name,
-      leagueId: quinipolo.league_id,
-      endDate: quinipolo.end_date,
-      hasBeenCorrected: quinipolo.has_been_corrected,
-      creationDate: quinipolo.creation_date,
-      _id: quinipolo.id,
-    }));
+    const transformedQuinipolos = quinipolos
+      .filter((quinipolo) =>
+        viewerCanRead(viewer, {
+          id: quinipolo.league_id,
+          is_private: quinipolo.leagues?.is_private,
+          created_by: quinipolo.leagues?.created_by,
+        })
+      )
+      .map((quinipolo) =>
+        redactUnreleasedAnswers(
+          {
+            id: quinipolo.id,
+            league_id: quinipolo.league_id,
+            league_name: quinipolo.leagues.league_name,
+            quinipolo: quinipolo.quinipolo,
+            end_date: quinipolo.end_date,
+            has_been_corrected: quinipolo.has_been_corrected,
+            creation_date: quinipolo.creation_date,
+            is_deleted: quinipolo.is_deleted,
+            participants_who_answered: quinipolo.participants_who_answered || [],
+            correct_answers: quinipolo.correct_answers || [],
+            leagueName: quinipolo.leagues.league_name,
+            leagueId: quinipolo.league_id,
+            endDate: quinipolo.end_date,
+            hasBeenCorrected: quinipolo.has_been_corrected,
+            creationDate: quinipolo.creation_date,
+            _id: quinipolo.id,
+          },
+          viewerModerates(viewer, quinipolo.league_id)
+        )
+      );
 
     res.status(200).json(transformedQuinipolos);
   } catch (error) {
@@ -254,10 +299,17 @@ const getAllQuinipolo = async (req, res) => {
 
 const createNewQuinipolo = async (req, res) => {
   try {
+    if (!req.user?.id) return res.sendStatus(401);
     // Accept snake_case as the canonical naming; support legacy camelCase as fallback
     const leagueId = req.body.league_id || req.body.leagueId;
     const endDate = req.body.end_date || req.body.endDate;
     const creationDate = req.body.creation_date || req.body.creationDate;
+
+    if (!(await isLeagueModerator(req.user.id, leagueId))) {
+      return res
+        .status(403)
+        .json({ error: "Only league moderators can do this" });
+    }
 
     if (endDate) {
       // Get league from Supabase instead of MongoDB
@@ -636,6 +688,10 @@ const extractTeamsFromQuinipolo = (quinipoloItems) => {
 const getQuinipoloByLeague = async (req, res) => {
   try {
     const leagueId = req.params.leagueId;
+    const access = await readAccess(req, leagueId);
+    if (!access.ok) {
+      return res.status(404).json({ error: "League not found" });
+    }
 
     // Get quinipolos with league information
     const { data, error } = await supabase
@@ -653,10 +709,15 @@ const getQuinipoloByLeague = async (req, res) => {
     }
 
     // Transform the data to include league_name at the top level
-    const quinipolosWithLeagueName = data.map((quinipolo) => ({
-      ...quinipolo,
-      league_name: quinipolo.leagues.league_name,
-    }));
+    const quinipolosWithLeagueName = data.map((quinipolo) =>
+      redactUnreleasedAnswers(
+        {
+          ...quinipolo,
+          league_name: quinipolo.leagues.league_name,
+        },
+        access.reveal
+      )
+    );
 
     res.status(200).json(quinipolosWithLeagueName);
   } catch (error) {
@@ -689,26 +750,33 @@ const getQuinipoloById = async (req, res) => {
       return res.status(404).json({ message: "Quinipolo not found" });
     }
 
+    const access = await readAccess(req, quinipolo.league_id);
+    if (!access.ok) {
+      return res.status(404).json({ message: "Quinipolo not found" });
+    }
+
     // Transform to match expected format
-    const transformedQuinipolo = {
-      id: quinipolo.id,
-      league_id: quinipolo.league_id,
-      league_name: quinipolo.leagues.league_name,
-      quinipolo: quinipolo.quinipolo,
-      end_date: quinipolo.end_date,
-      has_been_corrected: quinipolo.has_been_corrected,
-      creation_date: quinipolo.creation_date,
-      is_deleted: quinipolo.is_deleted,
-      participants_who_answered: quinipolo.participants_who_answered || [],
-      correct_answers: quinipolo.correct_answers || [],
-      // Legacy fields for backward compatibility
-      leagueName: quinipolo.leagues.league_name,
-      leagueId: quinipolo.league_id,
-      endDate: quinipolo.end_date,
-      hasBeenCorrected: quinipolo.has_been_corrected,
-      creationDate: quinipolo.creation_date,
-      _id: quinipolo.id,
-    };
+    const transformedQuinipolo = redactUnreleasedAnswers(
+      {
+        id: quinipolo.id,
+        league_id: quinipolo.league_id,
+        league_name: quinipolo.leagues.league_name,
+        quinipolo: quinipolo.quinipolo,
+        end_date: quinipolo.end_date,
+        has_been_corrected: quinipolo.has_been_corrected,
+        creation_date: quinipolo.creation_date,
+        is_deleted: quinipolo.is_deleted,
+        participants_who_answered: quinipolo.participants_who_answered || [],
+        correct_answers: quinipolo.correct_answers || [],
+        leagueName: quinipolo.leagues.league_name,
+        leagueId: quinipolo.league_id,
+        endDate: quinipolo.end_date,
+        hasBeenCorrected: quinipolo.has_been_corrected,
+        creationDate: quinipolo.creation_date,
+        _id: quinipolo.id,
+      },
+      access.reveal
+    );
 
     res.status(200).json(transformedQuinipolo);
   } catch (error) {
@@ -873,6 +941,11 @@ const getQuinipoloAnswersAndCorrections = async (req, res) => {
       return res.status(404).json({ message: "Quinipolo not found" });
     }
 
+    const access = await readAccess(req, quinipolo.league_id);
+    if (!access.ok) {
+      return res.status(404).json({ message: "Quinipolo not found" });
+    }
+
     // Get user answers using user_id from authenticated user
     const { data: answers, error: answersError } = await supabase
       .from("answers")
@@ -899,25 +972,27 @@ const getQuinipoloAnswersAndCorrections = async (req, res) => {
     }
 
     // Transform quinipolo to match expected format
-    const transformedQuinipolo = {
-      id: quinipolo.id,
-      league_id: quinipolo.league_id,
-      league_name: quinipolo.leagues.league_name,
-      quinipolo: quinipolo.quinipolo,
-      end_date: quinipolo.end_date,
-      has_been_corrected: quinipolo.has_been_corrected,
-      creation_date: quinipolo.creation_date,
-      is_deleted: quinipolo.is_deleted,
-      participants_who_answered: quinipolo.participants_who_answered || [],
-      correct_answers: quinipolo.correct_answers || [],
-      // Legacy fields for backward compatibility
-      leagueName: quinipolo.leagues.league_name,
-      leagueId: quinipolo.league_id,
-      endDate: quinipolo.end_date,
-      hasBeenCorrected: quinipolo.has_been_corrected,
-      creationDate: quinipolo.creation_date,
-      _id: quinipolo.id,
-    };
+    const transformedQuinipolo = redactUnreleasedAnswers(
+      {
+        id: quinipolo.id,
+        league_id: quinipolo.league_id,
+        league_name: quinipolo.leagues.league_name,
+        quinipolo: quinipolo.quinipolo,
+        end_date: quinipolo.end_date,
+        has_been_corrected: quinipolo.has_been_corrected,
+        creation_date: quinipolo.creation_date,
+        is_deleted: quinipolo.is_deleted,
+        participants_who_answered: quinipolo.participants_who_answered || [],
+        correct_answers: quinipolo.correct_answers || [],
+        leagueName: quinipolo.leagues.league_name,
+        leagueId: quinipolo.league_id,
+        endDate: quinipolo.end_date,
+        hasBeenCorrected: quinipolo.has_been_corrected,
+        creationDate: quinipolo.creation_date,
+        _id: quinipolo.id,
+      },
+      access.reveal
+    );
 
     // Include statistics in response if available and deadline passed
     if (deadlinePassed && quinipolo.answer_statistics) {
@@ -1215,6 +1290,12 @@ const correctQuinipolo = async (req, res) => {
       return res.status(404).json({ message: "Quinipolo not found" });
     }
 
+    if (!(await isLeagueModerator(req.user.id, quinipolo.league_id))) {
+      return res
+        .status(403)
+        .json({ error: "Only league moderators can do this" });
+    }
+
     const correctionCheck = validateCorrectionAnswers(
       answers,
       quinipolo.quinipolo
@@ -1445,6 +1526,12 @@ const editQuinipoloCorrection = async (req, res) => {
       return res.status(404).json({ message: "Quinipolo not found" });
     }
 
+    if (!(await isLeagueModerator(req.user.id, quinipolo.league_id))) {
+      return res
+        .status(403)
+        .json({ error: "Only league moderators can do this" });
+    }
+
     const correctionCheck = validateCorrectionAnswers(
       answers,
       quinipolo.quinipolo
@@ -1645,6 +1732,11 @@ const getQuinipoloCorrectedById = async (req, res) => {
       return res.status(404).json({ message: "Quinipolo not found" });
     }
 
+    const access = await readAccess(req, quinipolo.league_id);
+    if (!access.ok) {
+      return res.status(404).json({ message: "Quinipolo not found" });
+    }
+
     // Closed quinipolos cache statistics in answer_statistics.
     const deadlinePassed = new Date(quinipolo.end_date) < new Date();
     if (deadlinePassed) {
@@ -1683,7 +1775,8 @@ const getQuinipoloCorrectedById = async (req, res) => {
     }
 
     // Transform to match expected format
-    const transformedQuinipolo = {
+    const transformedQuinipolo = redactUnreleasedAnswers(
+      {
       id: quinipolo.id,
       league_id: quinipolo.league_id,
       league_name: quinipolo.leagues.league_name,
@@ -1702,7 +1795,9 @@ const getQuinipoloCorrectedById = async (req, res) => {
       hasBeenCorrected: quinipolo.has_been_corrected,
       creationDate: quinipolo.creation_date,
       _id: quinipolo.id,
-    };
+    },
+      access.reveal || deadlinePassed
+    );
 
     // Include statistics in response if available and deadline passed
     if (deadlinePassed && quinipolo.answer_statistics) {
@@ -1723,12 +1818,18 @@ const setQuinipoloAsDeleted = async (req, res) => {
   try {
     const { data: quinipolo, error: quinipoloError } = await supabase
       .from("quinipolos")
-      .select("id")
+      .select("id, league_id")
       .eq("id", id)
       .single();
 
     if (quinipoloError) {
       return res.status(404).json({ message: "Quinipolo not found" });
+    }
+
+    if (!(await isLeagueModerator(req.user?.id, quinipolo.league_id))) {
+      return res
+        .status(403)
+        .json({ error: "Only league moderators can do this" });
     }
 
     const { error: updateError } = await supabase

@@ -1,4 +1,5 @@
 const { supabase } = require("../services/supabaseClient");
+const { canReadLeague, loadLeague } = require("../middleware/roles");
 const {
   fetchAllEq,
   fetchProfilesByIds,
@@ -156,6 +157,10 @@ async function loadParticipantsLeaderboard(leagueId) {
 const getLeaderboardByLeagueId = async (req, res) => {
   const leagueId = req.params.leagueId;
   try {
+    const league = await loadLeague(leagueId);
+    if (!league || !(await canReadLeague(req.user?.id, league))) {
+      return res.status(404).json({ error: "League not found" });
+    }
     const participantsLeaderboard = await loadParticipantsLeaderboard(leagueId);
     return res.status(200).json({
       leagueId,

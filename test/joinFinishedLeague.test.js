@@ -188,7 +188,7 @@ test("join by id rejects a finished league with the create-blocked error", async
   const res = mockRes();
 
   await joinLeague(
-    { body: { leagueId: "league-1", username: "ana" } },
+    { user: { id: "user-1" }, body: { leagueId: "league-1", username: "someone-else" } },
     res
   );
 
@@ -204,7 +204,7 @@ test("join by id still adds a member to active, inactive, and suspended leagues"
     const res = mockRes();
 
     await joinLeague(
-      { body: { leagueId: "league-1", username: "ana" } },
+      { user: { id: "user-1" }, body: { leagueId: "league-1", username: "someone-else" } },
       res
     );
 
@@ -226,7 +226,7 @@ test("joining a finished league is a no-op for someone already in it", async () 
   const res = mockRes();
 
   await joinLeague(
-    { body: { leagueId: "league-1", username: "ana" } },
+    { user: { id: "user-1" }, body: { leagueId: "league-1", username: "someone-else" } },
     res
   );
 
@@ -240,8 +240,9 @@ test("share link join rejects a finished league and does not consume the link", 
 
   await joinLeagueByShareLink(
     {
+      user: { id: "user-1" },
       params: { shareToken: "tok" },
-      body: { userId: "user-1", username: "ana" },
+      body: { userId: "someone-else", username: "ana" },
     },
     res
   );
@@ -263,8 +264,9 @@ test("share link join still enrolls into an active league", async () => {
 
   await joinLeagueByShareLink(
     {
+      user: { id: "user-1" },
       params: { shareToken: "tok" },
-      body: { userId: "user-1", username: "ana" },
+      body: { userId: "someone-else", username: "ana" },
     },
     res
   );
@@ -297,11 +299,17 @@ test("auto-enroll alias global follows the live league status", async () => {
 });
 
 test("accepting a participant petition does not join a finished league", async () => {
-  useLeague({ status: "finished" });
+  useLeague({
+    status: "finished",
+    members: [{ user_id: "mod-1", role: "moderator" }],
+  });
   const res = mockRes();
 
   await acceptParticipantPetition(
-    { params: { leagueId: "league-1", petitionId: "pet-1" } },
+    {
+      user: { id: "mod-1" },
+      params: { leagueId: "league-1", petitionId: "pet-1" },
+    },
     res
   );
 
@@ -319,12 +327,18 @@ test("accepting a participant petition does not join a finished league", async (
 test("accepting a petition for an existing member of a finished league does not insert", async () => {
   useLeague({
     status: "finished",
-    members: [{ user_id: "user-1", role: "participant" }],
+    members: [
+      { user_id: "user-1", role: "participant" },
+      { user_id: "mod-1", role: "moderator" },
+    ],
   });
   const res = mockRes();
 
   await acceptParticipantPetition(
-    { params: { leagueId: "league-1", petitionId: "pet-1" } },
+    {
+      user: { id: "mod-1" },
+      params: { leagueId: "league-1", petitionId: "pet-1" },
+    },
     res
   );
 

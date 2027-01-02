@@ -4,12 +4,9 @@ const router = express.Router();
 const ScraperController = require("../controllers/ScraperController");
 const { authenticateToken } = require("../middleware/auth");
 
-// Match search when creating a quinipolo. The profile API hardcodes
-// hasScraperAccess so every active league can use it.
-router.get("/matches", ScraperController.getMatches);
-
-// Get results for a quinipolo
-router.get("/results", ScraperController.getResults);
+// Match search when creating a quinipolo. Any signed-in user can call it;
+// the profile API still reports hasScraperAccess so existing apps keep working.
+router.get("/matches", authenticateToken, ScraperController.getMatches);
+router.get("/results", authenticateToken, ScraperController.getResults);
 
 module.exports = router;
-

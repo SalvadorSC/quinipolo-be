@@ -12,10 +12,36 @@ const {
   isLeagueFinished,
   rejectIfLeagueFinished,
 } = require("../services/leagueStatus");
+const {
+  canReadLeague,
+  isLeagueMember,
+  isLeagueModerator,
+  loadViewer,
+  viewerCanRead,
+} = require("../middleware/roles");
+
+function actorId(req, res) {
+  if (!req.user?.id) {
+    res.sendStatus(401);
+    return null;
+  }
+  return req.user.id;
+}
+
+function redactQuinipoloRows(rows, reveal) {
+  if (!Array.isArray(rows)) return [];
+  if (reveal) return rows;
+  return rows.map((row) => {
+    if (!row || row.has_been_corrected) return row;
+    if (row.end_date && new Date(row.end_date) < new Date()) return row;
+    if (!Object.prototype.hasOwnProperty.call(row, "correct_answers")) return row;
+    return { ...row, correct_answers: [] };
+  });
+}
 
 const getAllLeaguesData = async (req, res) => {
   try {
-    const result = await buildAllLeaguesResponse();
+    const result = await buildAllLeaguesResponse(req.user?.id || null);
     res.status(200).json(result);
   } catch (error) {
     console.error("Error fetching leagues:", error);
@@ -51,53 +77,54 @@ async function loadLeagueParticipants(leagueId) {
 // Helper to build enriched leagues list. The list does not include member
 // rows — only the count — so a 400-member league does not fan out into a
 // profiles `.in(id)` that the API gateway rejects.
-const buildAllLeaguesResponse = async () => {
+const buildAllLeaguesResponse = async (viewerUserId) => {
+  const viewer = await loadViewer(viewerUserId);
   const { data: leagues, error: leaguesError } = await supabase
     .from("leagues")
     .select("*");
   if (leaguesError) throw leaguesError;
 
+  // The list only tells the caller about their own pending join request.
+  // Other people's requests stay on the moderator detail view.
+  let ownPetitions = [];
+  if (viewerUserId) {
+    const { data: petitionsData, error: petitionsError } = await supabase
+      .from("league_petitions")
+      .select("id, user_id, username, status, type, date, league_id")
+      .eq("user_id", viewerUserId)
+      .eq("type", "participant")
+      .eq("status", "pending");
+    if (petitionsError) throw petitionsError;
+    ownPetitions = petitionsData || [];
+  }
+
+  const visible = (leagues || []).filter((league) =>
+    viewerCanRead(viewer, league)
+  );
+
   const result = await Promise.all(
-    leagues.map(async (league) => {
+    visible.map(async (league) => {
       const participantsCount = await countEq(supabase, {
         table: "user_leagues",
         column: "league_id",
         value: league.id,
       });
 
-      // Petitions from league_petitions table
-      let participantPetitions = [];
-      let moderatorPetitions = [];
-      const { data: petitionsData } = await supabase
-        .from("league_petitions")
-        .select("id, user_id, username, status, type, date")
-        .eq("league_id", league.id);
-      if (petitionsData) {
-        participantPetitions = petitionsData
-          .filter((p) => p.type === "participant")
-          .map((p) => ({
-            _id: p.id,
-            userId: p.user_id,
-            username: p.username,
-            status: p.status,
-            date: p.date,
-          }));
-        moderatorPetitions = petitionsData
-          .filter((p) => p.type === "moderator")
-          .map((p) => ({
-            _id: p.id,
-            userId: p.user_id,
-            username: p.username,
-            status: p.status,
-            date: p.date,
-          }));
-      }
+      const participantPetitions = ownPetitions
+        .filter((petition) => petition.league_id === league.id)
+        .map((petition) => ({
+          _id: petition.id,
+          userId: petition.user_id,
+          username: petition.username,
+          status: petition.status,
+          date: petition.date,
+        }));
 
       return {
         ...league,
         participantsCount,
         participantPetitions,
-        moderatorPetitions,
+        moderatorPetitions: [],
       };
     })
   );
@@ -125,6 +152,14 @@ const getLeagueData = async (req, res) => {
       return res.status(404).json({ error: "League not found" });
     }
 
+    if (!(await canReadLeague(req.user?.id, league))) {
+      return res.status(404).json({ error: "League not found" });
+    }
+
+    const revealModeratorData = req.user?.id
+      ? await isLeagueModerator(req.user.id, leagueId)
+      : false;
+
     // FE will handle hiding special leagues like "Test" for non-moderators
 
     // 2. Members and usernames. An unbatched profiles `.in(id)` of all 400
@@ -140,32 +175,34 @@ const getLeagueData = async (req, res) => {
         .json({ error: participantsError.message || "Internal Server Error" });
     }
 
-    // 4. Get moderator petitions and participant petitions from league_petitions table
+    // Petitions include other people's names. Only moderators receive them.
     let participantPetitions = [];
     let moderatorPetitions = [];
-    const { data: petitionsData } = await supabase
-      .from("league_petitions")
-      .select("id, user_id, username, status, type, date")
-      .eq("league_id", leagueId);
-    if (petitionsData) {
-      participantPetitions = petitionsData
-        .filter((p) => p.type === "participant")
-        .map((p) => ({
-          _id: p.id,
-          userId: p.user_id,
-          username: p.username,
-          status: p.status,
-          date: p.date,
-        }));
-      moderatorPetitions = petitionsData
-        .filter((p) => p.type === "moderator")
-        .map((p) => ({
-          _id: p.id,
-          userId: p.user_id,
-          username: p.username,
-          status: p.status,
-          date: p.date,
-        }));
+    if (revealModeratorData) {
+      const { data: petitionsData } = await supabase
+        .from("league_petitions")
+        .select("id, user_id, username, status, type, date")
+        .eq("league_id", leagueId);
+      if (petitionsData) {
+        participantPetitions = petitionsData
+          .filter((p) => p.type === "participant")
+          .map((p) => ({
+            _id: p.id,
+            userId: p.user_id,
+            username: p.username,
+            status: p.status,
+            date: p.date,
+          }));
+        moderatorPetitions = petitionsData
+          .filter((p) => p.type === "moderator")
+          .map((p) => ({
+            _id: p.id,
+            userId: p.user_id,
+            username: p.username,
+            status: p.status,
+            date: p.date,
+          }));
+      }
     }
 
     // 5. Get quinipolos to answer and correct
@@ -190,8 +227,14 @@ const getLeagueData = async (req, res) => {
       participants,
       participantPetitions,
       moderatorPetitions,
-      quinipolosToAnswer: quinipolosToAnswer || [],
-      leaguesToCorrect: leaguesToCorrect || [],
+      quinipolosToAnswer: redactQuinipoloRows(
+        quinipolosToAnswer || [],
+        revealModeratorData
+      ),
+      leaguesToCorrect: redactQuinipoloRows(
+        leaguesToCorrect || [],
+        revealModeratorData
+      ),
       moderatorArray: participants
         .filter((p) => p.role === "moderator")
         .map((p) => p.username),
@@ -204,7 +247,9 @@ const getLeagueData = async (req, res) => {
 // create new league - Updated for Supabase and Stripe integration
 const createNewLeague = async (req, res) => {
   try {
-    const { leagueName, isPrivate, tier, userId } = req.body;
+    const userId = actorId(req, res);
+    if (!userId) return;
+    const { leagueName, isPrivate, tier } = req.body;
     // Accept either icon_style or iconStyle (camelCase) from request. For
     // backwards compatibility, if legacy flat fields are provided, compose
     // a minimal icon_style object from them.
@@ -223,11 +268,10 @@ const createNewLeague = async (req, res) => {
           }
         : null);
 
-    // Accept either `name` or `leagueName` for backwards compatibility
-    if (!leagueName || !tier || !userId) {
+    if (!leagueName || !tier) {
       return res
         .status(400)
-        .json({ error: "Name or leagueName, tier, and userId are required" });
+        .json({ error: "Name or leagueName, and tier, are required" });
     }
 
     // Check if user has permission to create leagues
@@ -383,26 +427,49 @@ const deleteLeague = async (req, res) => {
 
 const joinLeague = async (req, res) => {
   try {
-    const { leagueId, username } = req.body;
-    console.log("Joining league", username, leagueId);
+    const userId = actorId(req, res);
+    if (!userId) return;
+    const leagueId = req.params?.leagueId || req.body?.leagueId;
+    if (!leagueId) {
+      return res.status(400).json({ error: "League id is required" });
+    }
 
-    // Get user ID from username
     const { data: profile, error: profileError } = await supabase
       .from("profiles")
-      .select("id")
-      .eq("username", username)
+      .select("id, username")
+      .eq("id", userId)
       .single();
 
-    if (profileError) {
-      console.error("Error finding user profile:", profileError);
+    if (profileError || !profile) {
+      console.error("Error finding user profile");
       return res.status(404).json({ error: "User not found" });
     }
 
-    // Use the Supabase version to join the league
+    const { data: leagueRow, error: leagueLookupError } = await supabase
+      .from("leagues")
+      .select("id, is_private, status")
+      .eq("id", leagueId)
+      .maybeSingle();
+
+    if (leagueLookupError) {
+      console.error("Error fetching league for join");
+      return res.status(500).json({ error: "Error fetching league" });
+    }
+    if (!leagueRow) {
+      return res.status(404).json({ error: "League not found" });
+    }
+    // A private league is joined by an approved request or a share link.
+    if (leagueRow.is_private === true) {
+      return res.status(400).json({
+        error: "Private leagues require an invitation or an approved request",
+        message: "Private leagues require an invitation or an approved request",
+      });
+    }
+
     const joinResult = await joinLeagueByIdSupabase(
       leagueId,
       profile.id,
-      username
+      profile.username
     );
     if (joinResult && rejectIfLeagueFinished(res, joinResult.league)) {
       return;
@@ -814,7 +881,24 @@ const buildLeagueResponse = async (leagueId) => {
 const createPetition = async (req, res, petitionType) => {
   try {
     const leagueId = req.params.leagueId;
-    const { userId, username } = req.body;
+    const userId = actorId(req, res);
+    if (!userId) return;
+
+    const { data: profile, error: profileError } = await supabase
+      .from("profiles")
+      .select("id, username")
+      .eq("id", userId)
+      .single();
+    if (profileError || !profile) {
+      return res.status(404).json({ error: "User not found" });
+    }
+    const username = profile.username;
+
+    if (petitionType === "moderator" && !(await isLeagueMember(userId, leagueId))) {
+      return res
+        .status(403)
+        .json({ error: "Only league members can request moderation" });
+    }
 
     // Ensure league exists
     const { error: leagueError } = await supabase
@@ -889,8 +973,8 @@ const createPetition = async (req, res, petitionType) => {
       }
     }
 
-    // For LeagueList flow, return full list
-    const listResponse = await buildAllLeaguesResponse();
+    // For LeagueList flow, return the list the caller is allowed to see.
+    const listResponse = await buildAllLeaguesResponse(userId);
     return res.status(200).json(listResponse);
   } catch (error) {
     console.error(`Error creating ${petitionType} petition:`, error);
@@ -908,6 +992,16 @@ const updatePetitionStatus = async (
   try {
     const leagueId = req.params.leagueId;
     const petitionId = req.params.petitionId;
+    const actor = actorId(req, res);
+    if (!actor) return;
+
+    if (newStatus !== "cancelled") {
+      if (!(await isLeagueModerator(actor, leagueId))) {
+        return res
+          .status(403)
+          .json({ error: "Only league moderators can do this" });
+      }
+    }
 
     // Fetch petition row
     const { data: petitionRow, error: petitionError } = await supabase
@@ -922,6 +1016,15 @@ const updatePetitionStatus = async (
     }
     if (!petitionRow) {
       return res.status(404).json({ error: "Petition not found" });
+    }
+
+    if (newStatus === "cancelled") {
+      const moderator = await isLeagueModerator(actor, leagueId);
+      if (petitionRow.user_id !== actor && !moderator) {
+        return res
+          .status(403)
+          .json({ error: "Only the requester can cancel this" });
+      }
     }
 
     // Accepting a petition for someone who is not already a member is a join.
@@ -1122,17 +1225,11 @@ const getParticipantPetitions = (req, res) =>
 const generateShareLink = async (req, res) => {
   try {
     const leagueId = req.params.leagueId;
-    const { userId, expiresInDays = 7, maxUses = null } = req.body;
+    const userId = actorId(req, res);
+    if (!userId) return;
+    const { expiresInDays = 7, maxUses = null } = req.body || {};
 
-    // Verify user is a moderator of the league
-    const { data: userLeague, error: userLeagueError } = await supabase
-      .from("user_leagues")
-      .select("role")
-      .eq("league_id", leagueId)
-      .eq("user_id", userId)
-      .single();
-
-    if (userLeagueError || !userLeague || userLeague.role !== "moderator") {
+    if (!(await isLeagueModerator(userId, leagueId))) {
       return res
         .status(403)
         .json({ error: "Only moderators can generate share links" });
@@ -1182,7 +1279,18 @@ const generateShareLink = async (req, res) => {
 const joinLeagueByShareLink = async (req, res) => {
   try {
     const { shareToken } = req.params;
-    const { userId, username } = req.body;
+    const userId = actorId(req, res);
+    if (!userId) return;
+
+    const { data: profile, error: profileError } = await supabase
+      .from("profiles")
+      .select("id, username")
+      .eq("id", userId)
+      .single();
+    if (profileError || !profile) {
+      return res.status(404).json({ error: "User not found" });
+    }
+    const username = profile.username;
 
     // Find the share link
     const { data: shareLink, error: shareLinkError } = await supabase
@@ -1284,17 +1392,10 @@ const joinLeagueByShareLink = async (req, res) => {
 const getShareLinks = async (req, res) => {
   try {
     const leagueId = req.params.leagueId;
-    const { userId } = req.query;
+    const userId = actorId(req, res);
+    if (!userId) return;
 
-    // Verify user is a moderator of the league
-    const { data: userLeague, error: userLeagueError } = await supabase
-      .from("user_leagues")
-      .select("role")
-      .eq("league_id", leagueId)
-      .eq("user_id", userId)
-      .single();
-
-    if (userLeagueError || !userLeague || userLeague.role !== "moderator") {
+    if (!(await isLeagueModerator(userId, leagueId))) {
       return res
         .status(403)
         .json({ error: "Only moderators can view share links" });
@@ -1334,17 +1435,10 @@ const getShareLinks = async (req, res) => {
 const deactivateShareLink = async (req, res) => {
   try {
     const { leagueId, shareLinkId } = req.params;
-    const { userId } = req.body;
+    const userId = actorId(req, res);
+    if (!userId) return;
 
-    // Verify user is a moderator of the league
-    const { data: userLeague, error: userLeagueError } = await supabase
-      .from("user_leagues")
-      .select("role")
-      .eq("league_id", leagueId)
-      .eq("user_id", userId)
-      .single();
-
-    if (userLeagueError || !userLeague || userLeague.role !== "moderator") {
+    if (!(await isLeagueModerator(userId, leagueId))) {
       return res
         .status(403)
         .json({ error: "Only moderators can deactivate share links" });

@@ -492,11 +492,10 @@ test("league list returns the member count and no participants array", async () 
   assert.equal(global.participantsCount, 400);
   assert.equal(global.current_participants, 400);
   assert.equal(Object.hasOwn(global, "participants"), false);
-  assert.equal(global.participantPetitions.length, 1);
-  assert.equal(global.participantPetitions[0].username, "pending-user");
+  // Anonymous callers do not receive private leagues or other people's requests.
+  assert.equal(global.participantPetitions.length, 0);
   assert.equal(global.moderatorPetitions.length, 0);
-  assert.equal(small.participantsCount, 2);
-  assert.equal(Object.hasOwn(small, "participants"), false);
+  assert.equal(small, undefined);
   assert.equal(calls.filter((call) => call.table === "profiles").length, 0);
   assert.ok(
     calls

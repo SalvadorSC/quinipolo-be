@@ -5,6 +5,10 @@ const sharp = require("sharp");
 const router = express.Router();
 const { TEAMS_LOGOS_DIR, TEAMS_LOGOS_DIR1 } = require("../graphics/constants/theme");
 const { clearLogoIndex } = require("../graphics/utils/teamLogoResolver");
+const { authenticateToken } = require("../middleware/auth");
+const { requireGlobalAdmin } = require("../middleware/roles");
+
+router.use(authenticateToken, requireGlobalAdmin);
 
 const TEAMS_LOGO_DIRS = [TEAMS_LOGOS_DIR, TEAMS_LOGOS_DIR1].filter(Boolean);
 const VALID_EXT = [".png", ".jpg", ".jpeg", ".webp", ".svg"];
